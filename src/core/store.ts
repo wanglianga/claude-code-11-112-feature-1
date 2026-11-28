@@ -2,19 +2,39 @@ import { sampleDocument, upsertKeyframe, removeKeyframe } from './animation';
 import {
   computeViews,
   reparentPreserveWorld,
+  trsToValues,
   CycleError,
   defaultLocal,
 } from './scene';
-import { SingularMatrixError, ShearUnsupportedError } from './math2d';
+import {
+  decomposeTRS,
+  invert,
+  multiply,
+  SingularMatrixError,
+  ShearUnsupportedError,
+} from './math2d';
 import {
   createInitialDocument,
 } from './character';
+import {
+  applyWeightBrush,
+  computeSkin,
+  isSkinCurrent,
+  makeBindPose,
+  rebindMesh,
+  resolveBoneRemoval,
+  setBindVertex,
+  setWeightMode,
+  validateMesh,
+} from './skinning';
 import type {
   AnimatableProp,
+  MeshSkin,
   ObjectView,
   SceneDocument,
   SceneObject,
   ShapeDef,
+  WeightMode,
 } from './types';
 
 interface HistoryEntry {
@@ -42,6 +62,26 @@ export interface StoreState {
   lastSavedAt: number | null;
   dirty: boolean;
   revision: number;
+  /** 当前选中的网格（无则为 null） */
+  selectedMeshId: string | null;
+  /** 画布交互模式：对象编辑 / 网格编辑 */
+  editMode: 'objects' | 'mesh';
+  /** 网格笔刷当前作用的骨 */
+  brushBoneId: string | null;
+  /** 笔刷目标权重（绝对），0..1 */
+  brushTarget: number;
+  /** 每个网格的变形结果（含版本与指纹），只接受与当前网格一致的结果 */
+  meshes: Record<string, MeshSkin>;
+  /** 删除有贡献骨前的待决冲突（等待用户重绑或删图） */
+  pendingBoneConflict: BoneConflict | null;
+}
+
+/** 删除骨时与网格贡献冲突的待决信息 */
+export interface BoneConflict {
+  objectId: string;
+  objectName: string;
+  /** 受影响的网格及其中该骨的权重名额 */
+  affected: Array<{ meshId: string; meshName: string; vertexCount: number }>;
 }
 
 const HISTORY_LIMIT = 120;
@@ -55,7 +95,10 @@ function newObjectId(): string {
 }
 
 function clone(doc: SceneDocument): SceneDocument {
-  return structuredClone(doc);
+  const c = structuredClone(doc);
+  // 兼容旧存档：缺失 meshes 字段的文档补空表
+  if (!c.meshes) c.meshes = {};
+  return c;
 }
 
 export class WorkbenchStore {
@@ -73,6 +116,14 @@ export class WorkbenchStore {
   private lastSavedAt: number | null = null;
   private dirty = false;
   private revision = 0;
+  private selectedMeshId: string | null = null;
+  private editMode: 'objects' | 'mesh' = 'objects';
+  private brushBoneId: string | null = null;
+  private brushTarget = 0.5;
+  private meshes: Record<string, MeshSkin> = {};
+  private pendingBoneConflict: BoneConflict | null = null;
+  /** 网格拖拽手势：一次手势一条历史 */
+  private meshGesture: { label: string; base: SceneDocument } | null = null;
   private listeners = new Set<Listener>();
   /** useSyncExternalStore 要求 getSnapshot 引用稳定，状态对象缓存到下次 emit */
   private cachedState: StoreState | null = null;
@@ -96,6 +147,10 @@ export class WorkbenchStore {
       .filter((o) => !o.isBackground)
       .sort((a, b) => a.order - b.order)[0];
     this.selectedId = first?.id ?? null;
+    this.recomputeMeshes();
+    const firstMesh = Object.values(this.doc.meshes).sort((a, b) => a.order - b.order)[0];
+    this.selectedMeshId = firstMesh?.id ?? null;
+    this.brushBoneId = firstMesh?.bones[0] ?? null;
   }
 
   // ---------- 订阅 ----------
@@ -139,6 +194,12 @@ export class WorkbenchStore {
       lastSavedAt: this.lastSavedAt,
       dirty: this.dirty,
       revision: this.revision,
+      selectedMeshId: this.selectedMeshId,
+      editMode: this.editMode,
+      brushBoneId: this.brushBoneId,
+      brushTarget: this.brushTarget,
+      meshes: this.meshes,
+      pendingBoneConflict: this.pendingBoneConflict,
     };
   }
 
@@ -218,9 +279,49 @@ export class WorkbenchStore {
     this.displayDoc = this.doc;
     this.scrubbing = false;
     this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
     this.repairSelection();
     this.dirty = true;
     this.emit();
+  }
+
+  /**
+   * 重算全部网格的变形快照。
+   * 每个快照都带当前网格的内容指纹与版本；只有与当前网格一致的变形才被接受
+   * （撤销笔刷、换网格表示、删除骨等改变网格的编辑都会让旧快照自然失效）。
+   */
+  private recomputeMeshes(): void {
+    const next: Record<string, MeshSkin> = {};
+    for (const [id, mesh] of Object.entries(this.displayDoc.meshes)) {
+      const skin = computeSkin(mesh, this.views);
+      // 二次确认：指纹/版本与当前网格一致才收录（防止并发/陈旧路径写入）
+      if (isSkinCurrent(mesh, skin)) {
+        next[id] = skin;
+      }
+    }
+    this.meshes = next;
+    // 选区修复：选中的网格若已不存在，落到第一个可用网格
+    if (this.selectedMeshId && !this.doc.meshes[this.selectedMeshId]) {
+      this.selectedMeshId =
+        Object.values(this.doc.meshes).sort((a, b) => a.order - b.order)[0]?.id ?? null;
+    }
+    if (this.brushBoneId && this.selectedMeshId) {
+      const m = this.doc.meshes[this.selectedMeshId];
+      if (m && !m.bones.includes(this.brushBoneId)) {
+        this.brushBoneId = m.bones[0] ?? null;
+      }
+    }
+    if (!this.brushBoneId && this.selectedMeshId) {
+      this.brushBoneId = this.doc.meshes[this.selectedMeshId]?.bones[0] ?? null;
+    }
+  }
+
+  /** 当前网格的变形结果（仅当与网格一致时返回，否则 null） */
+  getSkin(meshId: string): MeshSkin | null {
+    const mesh = this.displayDoc.meshes[meshId];
+    if (!mesh) return null;
+    const skin = this.meshes[meshId];
+    return isSkinCurrent(mesh, skin) ? skin : null;
   }
 
   /** 选区修复：对象被删除/撤销消失后，选区落到父级或最近的存活对象 */
@@ -253,6 +354,7 @@ export class WorkbenchStore {
     this.doc = draft;
     this.displayDoc = this.doc;
     this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
     this.repairSelection();
     this.dirty = true;
     this.emit();
@@ -271,6 +373,7 @@ export class WorkbenchStore {
     this.doc = base;
     this.displayDoc = this.doc;
     this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
     this.repairSelection();
     this.emit();
   }
@@ -288,6 +391,7 @@ export class WorkbenchStore {
     this.scrubbing = false;
     this.playTime = 0;
     this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
     this.repairSelection();
     this.dirty = true;
     this.emit();
@@ -305,6 +409,7 @@ export class WorkbenchStore {
     this.scrubbing = false;
     this.playTime = 0;
     this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
     this.repairSelection();
     this.dirty = true;
     this.emit();
@@ -379,30 +484,405 @@ export class WorkbenchStore {
   deleteObject(id: string): void {
     const target = this.doc.objects[id];
     if (!target) return;
-    // 先决定删除后的选区：父级优先，否则最近的存活非背景对象
+
+    // 收集删除集合（自身 + 后代）
+    const doomed = this.collectSubtreeIds(this.doc, id);
+
+    // 删除有贡献的骨前必须“先重绑或明确删图”，不能静默让顶点跳原点
+    const conflicts = this.findBoneConflicts(doomed);
+    if (conflicts.length > 0) {
+      this.pendingBoneConflict = {
+        objectId: id,
+        objectName: target.name,
+        affected: conflicts,
+      };
+      this.emit();
+      return;
+    }
+
+    this.performDelete(id, doomed);
+  }
+
+  /** 收集自身与所有后代 id */
+  private collectSubtreeIds(doc: SceneDocument, id: string): string[] {
+    const seen = new Set<string>();
+    const stack = [id];
+    while (stack.length) {
+      const cur = stack.pop()!;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      for (const o of Object.values(doc.objects)) {
+        if (o.parentId === cur) stack.push(o.id);
+      }
+    }
+    return [...seen];
+  }
+
+  /** 找出这些将被删除的对象中，是否有网格把它当作有贡献的骨 */
+  private findBoneConflicts(
+    objectIds: string[],
+  ): Array<{ meshId: string; meshName: string; vertexCount: number }> {
+    const set = new Set(objectIds);
+    const out: Array<{ meshId: string; meshName: string; vertexCount: number }> = [];
+    for (const mesh of Object.values(this.doc.meshes)) {
+      let count = 0;
+      for (const w of mesh.weights) {
+        for (const [bone, val] of Object.entries(w)) {
+          if (Math.abs(val) > 1e-12 && set.has(bone)) {
+            count += 1;
+            break;
+          }
+        }
+      }
+      if (count > 0) {
+        out.push({ meshId: mesh.id, meshName: mesh.name, vertexCount: count });
+      }
+    }
+    return out;
+  }
+
+  private performDelete(id: string, doomed: string[]): void {
+    const target = this.doc.objects[id];
+    if (!target) return;
     const fallback =
       (target.parentId && this.doc.objects[target.parentId]?.id) ||
       Object.values(this.doc.objects)
         .filter((o) => o.id !== id && !o.isBackground)
         .sort((a, b) => a.order - b.order)[0]?.id ||
       null;
+    const dead = new Set(doomed);
     this.mutate(`删除 ${target.name}`, (draft) => {
-      const collect = [id];
-      // 层级成环保护下的后代收集（正常情况下无子环）
-      const seen = new Set<string>();
-      while (collect.length) {
-        const cur = collect.pop()!;
-        if (seen.has(cur)) continue;
-        seen.add(cur);
-        for (const o of Object.values(draft.objects)) {
-          if (o.parentId === cur) collect.push(o.id);
-        }
-      }
-      for (const dead of seen) delete draft.objects[dead];
-      draft.rootOrder = draft.rootOrder.filter((rid) => !seen.has(rid));
+      for (const d of dead) delete draft.objects[d];
+      draft.rootOrder = draft.rootOrder.filter((rid) => !dead.has(rid));
     });
     this.selectedId = fallback;
     this.repairSelection();
+    this.emit();
+  }
+
+  // ---------- 删除骨冲突：重绑后删除 / 明确删图 ----------
+
+  /** 拒绝该操作，清除待决冲突 */
+  cancelBoneConflict(): void {
+    this.pendingBoneConflict = null;
+    this.emit();
+  }
+
+  /**
+   * 选项 A：先重绑再删除。
+   * 把待删骨的权重按其他骨原比例分摊，并以当前形态重绑，再删除对象。
+   * 若无法移除（没有别的骨承接）则拒绝并保留冲突，提示改用“明确删图”。
+   */
+  resolveBoneConflictWithRebind(): { ok: boolean; reason?: string } {
+    const conflict = this.pendingBoneConflict;
+    if (!conflict) return { ok: false, reason: '没有待处理的冲突' };
+    const doomed = this.collectSubtreeIds(this.doc, conflict.objectId);
+
+    // 先在草稿上对受影响网格做重绑（沿用当前视图）
+    const draft = clone(this.doc);
+    for (const entry of conflict.affected) {
+      for (const boneId of doomed) {
+        if (!draft.meshes[entry.meshId].bones.includes(boneId)) continue;
+        const res = resolveBoneRemoval(
+          draft.meshes[entry.meshId],
+          boneId,
+          this.views,
+        );
+        if (!res.ok || !res.mesh) {
+          if (res.reason) this.lastError = res.reason;
+          this.emit();
+          return { ok: false, reason: res.reason };
+        }
+        draft.meshes[entry.meshId] = res.mesh;
+      }
+    }
+    // 重绑成功：删除对象并落地网格
+    const dead = new Set(doomed);
+    this.mutate(`重绑并删除 ${conflict.objectName}`, (d2) => {
+      for (const [mid, m] of Object.entries(draft.meshes)) d2.meshes[mid] = m;
+      for (const d of dead) delete d2.objects[d];
+      d2.rootOrder = d2.rootOrder.filter((rid) => !dead.has(rid));
+    });
+    this.pendingBoneConflict = null;
+    this.selectedId = null;
+    this.repairSelection();
+    this.emit();
+    return { ok: true };
+  }
+
+  /** 选项 B：明确删除（受影响的）图稿，再删除对象 */
+  resolveBoneConflictWithArtwork(): { ok: boolean; reason?: string } {
+    const conflict = this.pendingBoneConflict;
+    if (!conflict) return { ok: false, reason: '没有待处理的冲突' };
+    const doomed = this.collectSubtreeIds(this.doc, conflict.objectId);
+    const dead = new Set(doomed);
+    const meshesToDrop = new Set(conflict.affected.map((a) => a.meshId));
+    this.mutate(`删除 ${conflict.objectName} 及其图稿`, (draft) => {
+      for (const mid of meshesToDrop) delete draft.meshes[mid];
+      for (const d of dead) delete draft.objects[d];
+      draft.rootOrder = draft.rootOrder.filter((rid) => !dead.has(rid));
+    });
+    this.pendingBoneConflict = null;
+    this.selectedId = null;
+    this.repairSelection();
+    this.emit();
+    return { ok: true };
+  }
+
+  // ---------- 网格编辑 ----------
+
+  selectMesh(id: string | null): void {
+    if (id !== null && !this.doc.meshes[id]) return;
+    this.selectedMeshId = id;
+    if (id) {
+      const mesh = this.doc.meshes[id];
+      if (!this.brushBoneId || !mesh.bones.includes(this.brushBoneId)) {
+        this.brushBoneId = mesh.bones.find((b) => !mesh.lockedBones.includes(b)) ?? null;
+      }
+    }
+    this.emit();
+  }
+
+  setEditMode(mode: 'objects' | 'mesh'): void {
+    this.editMode = mode;
+    this.emit();
+  }
+
+  setBrushBone(id: string | null): void {
+    this.brushBoneId = id;
+    this.emit();
+  }
+
+  setBrushTarget(t: number): void {
+    this.brushTarget = Math.max(0, Math.min(1, t));
+    this.emit();
+  }
+
+  /** 锁定/解锁某骨权重（锁定后笔刷不修改该骨） */
+  toggleBoneLock(meshId: string, boneId: string): void {
+    const mesh = this.doc.meshes[meshId];
+    if (!mesh || !mesh.bones.includes(boneId)) return;
+    this.mutate('切换骨锁定', (draft) => {
+      const m = draft.meshes[meshId];
+      if (m.lockedBones.includes(boneId)) {
+        m.lockedBones = m.lockedBones.filter((b) => b !== boneId);
+      } else {
+        m.lockedBones = [...m.lockedBones, boneId];
+      }
+      m.version += 1;
+    });
+    // 锁定的骨不能再作为刷子目标
+    if (this.brushBoneId === boneId) {
+      const m = this.doc.meshes[meshId];
+      this.brushBoneId = m.bones.find((b) => !m.lockedBones.includes(b)) ?? null;
+    }
+    this.emit();
+  }
+
+  /**
+   * 对一组顶点刷绝对权重（单次提交）。整笔原子：任一顶点不满足即整笔拒绝，
+   * 文档与历史保持不变，并以 lastError 说明原因。
+   */
+  paintWeights(
+    meshId: string,
+    vertexIndices: number[],
+    boneId: string,
+    target: number,
+  ): { ok: boolean; reason?: string } {
+    const mesh = this.doc.meshes[meshId];
+    if (!mesh) return { ok: false, reason: '网格不存在' };
+    const res = applyWeightBrush(mesh, vertexIndices, boneId, { target });
+    if (!res.ok || !res.mesh) {
+      const reason = res.reason ?? '刷权重被拒绝';
+      this.lastError = reason;
+      this.emit();
+      return { ok: false, reason };
+    }
+    const updated = res.mesh;
+    this.mutate(`刷权重 ${boneId}`, (draft) => {
+      draft.meshes[meshId] = updated;
+    });
+    this.emit();
+    return { ok: true };
+  }
+
+  /** 一次性设置某顶点的绑定世界坐标 */
+  moveBindVertex(meshId: string, index: number, world: { x: number; y: number }): void {
+    const mesh = this.doc.meshes[meshId];
+    if (!mesh) return;
+    const updated = setBindVertex(mesh, index, world);
+    this.mutate('拖动绑定顶点', (draft) => {
+      draft.meshes[meshId] = updated;
+    });
+  }
+
+  // 绑定顶点拖拽手势：一次手势一条历史
+  beginBindDrag(meshId: string): void {
+    if (this.meshGesture) this.endBindDrag();
+    this.meshGesture = { label: '拖动绑定顶点', base: clone(this.doc) };
+    this.pushHistory('拖动绑定顶点', this.meshGesture.base);
+    this.interruptPlayback();
+    void meshId;
+  }
+
+  updateBindDrag(meshId: string, index: number, world: { x: number; y: number }): void {
+    const mesh = this.doc.meshes[meshId];
+    if (!mesh) return;
+    const updated = setBindVertex(mesh, index, world);
+    const draft = clone(this.doc);
+    draft.meshes[meshId] = updated;
+    draft.version += 1;
+    this.doc = draft;
+    this.displayDoc = this.doc;
+    this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
+    this.dirty = true;
+    this.emit();
+  }
+
+  endBindDrag(): void {
+    this.meshGesture = null;
+  }
+
+  cancelBindDrag(): void {
+    if (!this.meshGesture) return;
+    const base = this.meshGesture.base;
+    this.meshGesture = null;
+    this.past.pop();
+    this.doc = base;
+    this.displayDoc = this.doc;
+    this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
+    this.emit();
+  }
+
+  /**
+   * 还原绑定：把参与绑定的骨恢复到绑定时的**世界姿态**，使网格逐点还原为原始图稿。
+   *
+   * 逐根骨（按层级由根到叶）求 局部 = inverse(当前父世界) · 绑定世界，再 TRS 分解，
+   * 因此即便祖先被移动，也能把受绑骨精确摆回绑定位姿。若该补偿矩阵不可逆或含剪切、
+   * 无法用 TRS 表达，则整次还原被拒绝并说明原因（不写半套结果）。
+   */
+  restoreBind(meshId: string): { ok: boolean; reason?: string } {
+    const mesh = this.doc.meshes[meshId];
+    if (!mesh) return { ok: false, reason: '网格不存在' };
+    const draft = clone(this.doc);
+
+    // 依据对象层级计算每根受绑骨的深度，根优先
+    const depthOf = (id: string): number => {
+      let d = 0;
+      let cur = draft.objects[id]?.parentId ?? null;
+      let guard = 0;
+      while (cur && guard < 1000) {
+        d += 1;
+        cur = draft.objects[cur]?.parentId ?? null;
+        guard += 1;
+      }
+      return d;
+    };
+    const bones = [...mesh.bones].sort((a, b) => depthOf(a) - depthOf(b));
+
+    for (const bone of bones) {
+      const obj = draft.objects[bone];
+      const bp = mesh.bindPose[bone];
+      if (!obj || !bp) continue;
+      // 用当前草稿重算视图：前面骨已摆回，子骨据此求新的局部
+      const views = computeViews(draft);
+      const parentWorld = obj.parentId ? views[obj.parentId]?.world : null;
+      let localMat;
+      try {
+        localMat = parentWorld ? multiply(invert(parentWorld), bp.world) : bp.world;
+      } catch {
+        const reason = `还原绑定被拒绝：骨 ${bone} 的父级世界矩阵不可逆（零缩放），无法求回绑定位姿`;
+        this.lastError = reason;
+        this.emit();
+        return { ok: false, reason };
+      }
+      let trs;
+      try {
+        trs = decomposeTRS(localMat);
+      } catch (err) {
+        const reason = `还原绑定被拒绝：骨 ${bone} 回绑定位姿需要剪切分解（${err instanceof Error ? err.message : String(err)}）`;
+        this.lastError = reason;
+        this.emit();
+        return { ok: false, reason };
+      }
+      obj.local = trsToValues(trs);
+    }
+
+    this.mutate(`还原绑定 ${mesh.name}`, (target) => {
+      for (const bone of bones) {
+        target.objects[bone].local = { ...draft.objects[bone].local };
+      }
+    });
+    this.recomputeMeshes();
+    const skin = this.getSkin(meshId);
+    if (!skin || !skin.ok) {
+      this.lastError = `还原绑定后仍有问题：${skin?.issues.join('；') ?? '网格不存在'}`;
+      this.emit();
+      return { ok: false, reason: this.lastError };
+    }
+    this.emit();
+    return { ok: true };
+  }
+
+  /** 以当前形态重绑：烘焙当前世界坐标为新绑定顶点，刷新绑定姿态 */
+  rebind(meshId: string): { ok: boolean; reason?: string } {
+    const mesh = this.doc.meshes[meshId];
+    if (!mesh) return { ok: false, reason: '网格不存在' };
+    const res = rebindMesh(mesh, this.views);
+    if (!res.ok || !res.mesh) {
+      this.lastError = res.reason ?? '重绑被拒绝';
+      this.emit();
+      return { ok: false, reason: res.reason };
+    }
+    const updated = res.mesh;
+    this.mutate(`重绑 ${mesh.name}`, (draft) => {
+      draft.meshes[meshId] = updated;
+    });
+    this.emit();
+    return { ok: true };
+  }
+
+  /** 切换权重表示（dense 全骨向量 / sparse 非零骨权对），逻辑权重不变 */
+  changeWeightMode(meshId: string, mode: WeightMode): void {
+    const mesh = this.doc.meshes[meshId];
+    if (!mesh || mesh.weightMode === mode) return;
+    const updated = setWeightMode(mesh, mode);
+    this.mutate(`切换权重表示→${mode}`, (draft) => {
+      draft.meshes[meshId] = updated;
+    });
+    this.emit();
+  }
+
+  /** 删除单个网格图稿（明确删图） */
+  deleteMesh(meshId: string): void {
+    if (!this.doc.meshes[meshId]) return;
+    this.mutate('删除网格图稿', (draft) => {
+      delete draft.meshes[meshId];
+    });
+    if (this.selectedMeshId === meshId) this.selectedMeshId = null;
+    this.recomputeMeshes();
+    this.emit();
+  }
+
+  /** 校验当前网格（供 UI/测试展示） */
+  validateMeshById(meshId: string): { ok: boolean; issues: string[] } {
+    const mesh = this.doc.meshes[meshId];
+    return mesh ? validateMesh(mesh) : { ok: false, issues: ['网格不存在'] };
+  }
+
+  /** 重新记录若干骨的绑定姿态（例如换父后使绑定与新层级一致） */
+  rebindBones(meshId: string, boneIds?: string[]): void {
+    const mesh = this.doc.meshes[meshId];
+    if (!mesh) return;
+    const targets = boneIds ?? mesh.bones;
+    this.mutate('更新绑定姿态', (draft) => {
+      const m = draft.meshes[meshId];
+      const pose = makeBindPose(targets, this.views);
+      for (const [b, p] of Object.entries(pose)) m.bindPose[b] = p;
+      m.version += 1;
+    });
     this.emit();
   }
 
@@ -578,6 +1058,7 @@ export class WorkbenchStore {
     this.scrubbing = false;
     this.displayDoc = this.doc;
     this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
     this.emit();
   }
 
@@ -593,6 +1074,7 @@ export class WorkbenchStore {
     this.playTime = t;
     this.displayDoc = sampleDocument(this.doc, t);
     this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
     this.emit();
   }
 
@@ -613,6 +1095,7 @@ export class WorkbenchStore {
     this.scrubbing = false;
     this.playTime = 0;
     this.views = computeViews(this.displayDoc);
+    this.recomputeMeshes();
     this.lastSavedAt = savedAt;
     this.dirty = false;
     this.repairSelection();
@@ -630,6 +1113,7 @@ export class WorkbenchStore {
     this.scrubbing = false;
     this.playTime = 0;
     this.views = computeViews(fresh);
+    this.recomputeMeshes();
     this.dirty = true;
     this.repairSelection();
     this.emit();

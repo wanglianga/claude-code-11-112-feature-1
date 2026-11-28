@@ -1,5 +1,13 @@
-import type { Vec2 } from './math2d';
-import type { PropValues, SceneDocument, SceneObject, ShapeDef } from './types';
+import type { Mat3, Vec2 } from './math2d';
+import type {
+  PropValues,
+  SceneDocument,
+  SceneObject,
+  ShapeDef,
+  SkinMesh,
+  WeightMap,
+} from './types';
+import { computeViews } from './scene';
 
 /**
  * 内置矢量角色工厂。
@@ -183,14 +191,154 @@ export function createInitialDocument(): SceneDocument {
     .sort((a, b) => a.order - b.order)
     .map((o) => o.id);
 
-  return {
+  const doc: SceneDocument = {
     docId: 'default-document',
     name: '内置人偶角色',
     objects,
     rootOrder,
     duration: 5,
     version: 1,
+    meshes: {},
   };
+
+  // 袖口：横跨左前臂与左手掌的三角网格蒙皮图稿，绑定到这两根骨。
+  // 顶点存的是“绑定世界坐标”，绑定静止时还原为这里的原始网格。
+  doc.meshes['cuff-l'] = buildCuffMesh(doc, {
+    id: 'cuff-l',
+    name: '左侧袖口（前臂×手掌）',
+    side: 'l',
+  });
+  return doc;
+}
+
+/**
+ * 构造横跨前臂与手掌的袖口网格。
+ *
+ * 几何：沿前臂方向的一段“袖筒”轮廓（矩形环状带），中段（靠近肘/前臂）100% 绑前臂，
+ * 末端（靠近腕/手掌）100% 绑手掌，中段按比例过渡，使弯肘时袖口自然弯折而不是硬跟一根骨。
+ * 顶点/三角形均在世界坐标下定义，绑定到 forearm 与 hand 两根骨。
+ */
+function buildCuffMesh(
+  doc: SceneDocument,
+  opts: { id: string; name: string; side: 'l' | 'r' },
+): SkinMesh {
+  const views = computeViews(doc);
+  const forearmId = `forearm-${opts.side}`;
+  const handId = `hand-${opts.side}`;
+  const fv = views[forearmId];
+  const hv = views[handId];
+
+  // 前臂局部：从肘(0,0)到腕(0,84)，沿 +y 生长，宽 22。
+  // 袖口跨越腕部：从前臂中段(y=58)一直延伸到手掌起始之后(y=100)，
+  // 因此在几何上真正横跨“前臂 + 手掌”，而非只贴在前臂一端。
+  const fw = doc.objects[forearmId].shape;
+  const halfW = fw.kind === 'capsule' ? fw.w / 2 + 5 : 16; // 袖口比手臂略宽
+  const startY = 56;
+  const endY = 100; // 越过腕(84)进入手掌区域
+
+  // 沿轴向采样若干截面，用世界坐标记录左右两侧顶点
+  const rows = 5; // 截面数（5 个截面 -> 每侧 5 个顶点）
+  const left: Vec2[] = [];
+  const right: Vec2[] = [];
+  for (let r = 0; r < rows; r++) {
+    const t = r / (rows - 1);
+    const yLocal = startY + (endY - startY) * t;
+    // 前臂局部坐标 -> 世界
+    const pL = transformPt(fv.world, { x: -halfW, y: yLocal });
+    const pR = transformPt(fv.world, { x: halfW, y: yLocal });
+    left.push({ x: pL.x, y: pL.y });
+    right.push({ x: pR.x, y: pR.y });
+  }
+
+  // 顶点布局：左列 0..rows-1，右列 rows..2rows-1
+  const vertices: Vec2[] = [...left, ...right];
+  // 三角形：每个相邻截面之间左右两列组成两个三角形
+  const triangles: Array<[number, number, number]> = [];
+  for (let r = 0; r < rows - 1; r++) {
+    const l0 = r;
+    const l1 = r + 1;
+    const r0 = rows + r;
+    const r1 = rows + r + 1;
+    triangles.push([l0, r0, l1]);
+    triangles.push([l1, r0, r1]);
+  }
+
+  // 权重：靠近腕（末端，几何 y 越大）越偏向手掌；靠近肘越偏向前臂。
+  // 手掌影响沿前臂轴向从腕向前臂内侧递减，过渡区控制在末端。
+  const weights: WeightMap[] = vertices.map((p) => {
+    // 把世界点投影回前臂局部求其沿轴位置 t∈[0,1]（0 在开始，1 在末端）
+    const local = invTransformPt(fv.world, p);
+    const t = clamp01((local.y - startY) / (endY - startY));
+    // 末端完全追手掌，前端完全跟前臂；用平滑过渡
+    const wHand = smoothstep(0.45, 1.0, t);
+    return {
+      [forearmId]: 1 - wHand,
+      [handId]: wHand,
+    };
+  });
+
+  // 绑定姿态：记录前臂与手掌当前世界矩阵与局部 TRS
+  const bindPose: SkinMesh['bindPose'] = {};
+  for (const [id, v] of [
+    [forearmId, fv],
+    [handId, hv],
+  ] as const) {
+    bindPose[id] = {
+      world: [...v.world] as Mat3,
+      local: { ...doc.objects[id].local },
+    };
+  }
+
+  return {
+    id: opts.id,
+    name: opts.name,
+    vertices,
+    triangles,
+    weights,
+    weightMode: 'dense',
+    bones: [forearmId, handId],
+    bindPose,
+    lockedBones: [],
+    fill: 'rgba(226, 132, 84, 0.55)',
+    stroke: 'rgba(150, 74, 38, 0.95)',
+    order: 5000, // 叠在角色部件之上
+    version: 1,
+  };
+}
+
+function transformPt(M: Mat3, p: Vec2): Vec2 {
+  return {
+    x: M[0] * p.x + M[1] * p.y + M[2],
+    y: M[3] * p.x + M[4] * p.y + M[5],
+  };
+}
+
+function invTransformPt(M: Mat3, p: Vec2): Vec2 {
+  const a = M[0];
+  const b = M[1];
+  const c = M[2];
+  const d = M[3];
+  const e = M[4];
+  const f = M[5];
+  const det = a * e - b * d;
+  const invDet = det === 0 ? 0 : 1 / det;
+  const ia = e * invDet;
+  const ib = -b * invDet;
+  const id = -d * invDet;
+  const ie = a * invDet;
+  return {
+    x: ia * (p.x - c) + ib * (p.y - f),
+    y: id * (p.x - c) + ie * (p.y - f),
+  };
+}
+
+function clamp01(v: number): number {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp01((x - edge0) / (edge1 - edge0));
+  return t * t * (3 - 2 * t);
 }
 
 function buildArm(

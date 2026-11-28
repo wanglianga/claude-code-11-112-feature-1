@@ -47,6 +47,77 @@ export interface SceneDocument {
   /** 播放时长（秒） */
   duration: number;
   version: number;
+  /** 三角网格蒙皮图稿（例如横跨前臂与手掌的袖口），世界坐标独立于对象层级 */
+  meshes: Record<string, SkinMesh>;
+}
+
+/**
+ * 单个顶点的权重表：boneId -> 权重。
+ * - dense 模式：包含 SkinMesh.bones 中每一根骨（含权重 0），统一批遍历；
+ * - sparse 模式：只保留权重非 0 的骨对，少读少存，但需维护新增影响与归零删除。
+ */
+export type WeightMap = Record<string, number>;
+
+export type WeightMode = 'dense' | 'sparse';
+
+/** 一根骨在绑定姿态下的世界矩阵与局部 TRS（还原绑定姿态 / 换父后仍可按世界矩阵求解） */
+export interface BindBonePose {
+  world: Mat3;
+  local: PropValues;
+}
+
+/**
+ * 三角网格蒙皮图稿。
+ *
+ * 顶点存储的是 **绑定世界坐标**；每根骨的影响为
+ *   currentWorld · inverse(bindWorld)
+ * 作用于绑定顶点，再按权重加和。绑定静止时该矩阵为 I，顶点还原为原网格。
+ * 变形全程使用世界坐标，绝不混入对象局部坐标。
+ */
+export interface SkinMesh {
+  id: string;
+  name: string;
+  /** 绑定世界坐标（长度与 weights 一致） */
+  vertices: Vec2[];
+  /** 三角形索引（每项 3 个顶点下标） */
+  triangles: Array<[number, number, number]>;
+  /** 与 vertices 同序的权重表 */
+  weights: WeightMap[];
+  weightMode: WeightMode;
+  /** 本网格可能影响它的骨（密集表示的固定遍历顺序） */
+  bones: string[];
+  /** 参与绑定的骨 -> 绑定姿态 */
+  bindPose: Record<string, BindBonePose>;
+  /** 被画师锁定的骨：笔刷不修改其权重 */
+  lockedBones: string[];
+  fill: string;
+  stroke: string;
+  order: number;
+  /**
+   * 拓扑/权重/绑定版本的单调递增编号。
+   * 缓存与命中测试只接受与当前版本一致的变形结果，撤销笔刷后旧结果自然失效。
+   */
+  version: number;
+}
+
+/** 变形后的网格快照（供渲染与命中测试，携带版本与内容指纹防止陈旧结果） */
+export interface MeshSkin {
+  meshId: string;
+  version: number;
+  /** 拓扑 + 权重 + 绑定姿态的内容指纹；与当前网格不一致即视为陈旧，不进画布/命中测试 */
+  fingerprint: string;
+  positions: Vec2[];
+  totalWeights: number[];
+  /** 全局问题（缺骨 / 绑定不可逆 / 负权 / 权重和不为 1） */
+  issues: string[];
+  ok: boolean;
+  /**
+   * 两种权重表示的实读影响项数量（同一份逻辑权重）：
+   * - dense：每顶点遍历全部骨 = 顶点数 × 骨数；
+   * - sparse：只遍历非零骨权对；
+   * - actual：当前网格实际采用的表示所读取的项数。
+   */
+  readCounts: { dense: number; sparse: number; actual: number };
 }
 
 /** 过程化矢量图形：全部坐标定义在对象自身局部坐标系（原点为变换中心） */

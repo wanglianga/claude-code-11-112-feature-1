@@ -78,3 +78,31 @@ describe('App 挂载与端到端冒烟', () => {
     expect(select.value).toBe('pelvis');
   });
 });
+
+describe('网格蒙皮 UI 冒烟', () => {
+  it('首屏渲染网格蒙皮面板，列出袖口与前臂/手掌骨', () => {
+    vi.useFakeTimers();
+    render(<App />);
+    expect(screen.getByText('网格蒙皮（袖口）')).toBeTruthy();
+    // 影响来源列出前臂与手掌
+    expect(screen.getAllByText(/左侧袖口/).length).toBeGreaterThan(0);
+    // 权重表示对比
+    expect(screen.getByText('dense 实读项')).toBeTruthy();
+    expect(screen.getByText('sparse 实读项')).toBeTruthy();
+  });
+
+  it('删除有贡献的骨弹出冲突对话框，取消后骨仍在', () => {
+    vi.useFakeTimers();
+    render(<App />);
+    // 选中手掌并从对象树删除
+    fireEvent.click(screen.getByTestId('tree-node-hand-l'));
+    const node = screen.getByTestId('tree-node-hand-l');
+    const delBtn = within(node).getByTitle('删除对象（含后代）');
+    fireEvent.click(delBtn);
+    // 冲突对话框出现
+    expect(screen.getByRole('dialog')).toBeTruthy();
+    fireEvent.click(screen.getByText('取消'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByTestId('tree-node-hand-l')).toBeTruthy();
+  });
+});

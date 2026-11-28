@@ -5,6 +5,8 @@ import { Toolbar } from './components/Toolbar';
 import { CanvasStage } from './components/CanvasStage';
 import { ObjectTree } from './components/ObjectTree';
 import { DetailsPanel } from './components/DetailsPanel';
+import { MeshPanel } from './components/MeshPanel';
+import { BoneConflictDialog } from './components/BoneConflictDialog';
 import { Timeline } from './components/Timeline';
 import { useWorkbenchStore } from './hooks/useStore';
 
@@ -92,8 +94,10 @@ export default function App() {
         </div>
         <div className="right-col">
           <DetailsPanel store={store} />
+          <MeshPanel store={store} />
         </div>
       </main>
+      <BoneConflictDialog store={store} />
     </div>
   );
 }

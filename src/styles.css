@@ -482,3 +482,159 @@ canvas.stage:active {
     overflow-y: visible;
   }
 }
+
+/* ---------- 网格蒙皮面板 ---------- */
+.mesh-panel .seg {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 4px;
+}
+
+.mesh-panel .seg button {
+  flex: 1;
+}
+
+.mesh-panel .seg button.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: #fff;
+}
+
+.mesh-panel select,
+.mesh-panel input[type='range'] {
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.mesh-panel select {
+  width: 100%;
+  padding: 4px;
+  margin-bottom: 4px;
+}
+
+.bone-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.bone-row select {
+  width: auto;
+  flex-shrink: 0;
+  margin-bottom: 0;
+}
+
+.bone-row input[type='range'] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+
+.brush-val {
+  width: 44px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.lock-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.lock-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: var(--panel-2);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 12px;
+}
+
+.brush-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.vertex-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-height: 140px;
+  overflow-y: auto;
+  padding: 4px;
+  background: var(--panel-2);
+  border-radius: 6px;
+}
+
+.vertex-chip {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 10px;
+  padding: 2px 5px;
+  line-height: 1.2;
+  gap: 1px;
+}
+
+.vertex-chip.selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: #fff;
+}
+
+.vertex-chip.bad {
+  border-color: var(--danger);
+  color: #ffb8b8;
+}
+
+.vertex-sum {
+  font-size: 9px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 冲突对话框 ---------- */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+
+.modal {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px 20px;
+  max-width: 460px;
+  width: calc(100% - 40px);
+}
+
+.modal h3 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.conflict-list {
+  margin: 8px 0;
+  padding-left: 18px;
+  font-size: 13px;
+}
+
+.modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}

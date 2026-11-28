@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import type { WorkbenchStore } from '../core/store';
-import { hitRotateHandle, hitTest, renderScene } from '../core/renderer';
+import { hitRotateHandle, hitTest, hitTestMesh, renderScene } from '../core/renderer';
 import { invert, transformVector, type Mat3, type Vec2 } from '../core/math2d';
 import { useWorkbenchStore } from '../hooks/useStore';
 
@@ -10,6 +10,13 @@ const CANVAS_H = 560;
 type Gesture =
   | { kind: 'translate'; id: string; startPointer: Vec2; parentInvLinear: Mat3 }
   | { kind: 'rotate'; id: string; parentRotation: number }
+  | {
+      kind: 'vertex';
+      meshId: string;
+      vertexIndex: number;
+      /** 拖动起点为该顶点绑定世界坐标，指针相对绑定点的偏移 */
+      offset: Vec2;
+    }
   | null;
 
 interface Props {
@@ -37,6 +44,10 @@ export function CanvasStage({ store }: Props) {
       selectedId: state.selectedId,
       hoverId: state.hoverId,
       playing: state.playing,
+      selectedMeshId: state.selectedMeshId,
+      meshSkins: state.meshes,
+      editMode: state.editMode,
+      brushBoneId: state.brushBoneId,
     });
   }, [state]);
 
@@ -51,7 +62,35 @@ export function CanvasStage({ store }: Props) {
 
   const onPointerDown = (e: React.PointerEvent) => {
     const p = toCanvasPoint(e);
-    const { views, displayDoc, selectedId } = store.getState();
+    const { views, displayDoc, selectedId, editMode, selectedMeshId, meshes, brushBoneId, brushTarget } =
+      store.getState();
+
+    // ---- 网格编辑模式 ----
+    if (editMode === 'mesh') {
+      const meshHit = hitTestMesh(displayDoc, meshes, p, selectedMeshId, 10);
+      if (!meshHit) {
+        store.select(null);
+        return;
+      }
+      store.selectMesh(meshHit.meshId);
+      const mesh = displayDoc.meshes[meshHit.meshId];
+      // Shift/Alt + 点击 = 刷权重（Alt 避免与拖动冲突；此处用 Shift）
+      if (e.shiftKey && brushBoneId) {
+        store.paintWeights(meshHit.meshId, [meshHit.nearestVertex], brushBoneId, brushTarget);
+        return;
+      }
+      // 拖动绑定顶点：从当前“变形位置”反推绑定坐标的偏移
+      const bind = mesh.vertices[meshHit.nearestVertex];
+      gestureRef.current = {
+        kind: 'vertex',
+        meshId: meshHit.meshId,
+        vertexIndex: meshHit.nearestVertex,
+        offset: { x: bind.x - meshHit.nearestPoint.x, y: bind.y - meshHit.nearestPoint.y },
+      };
+      store.beginBindDrag(meshHit.meshId);
+      (e.target as Element).setPointerCapture(e.pointerId);
+      return;
+    }
 
     // 优先判断旋转手柄
     if (selectedId && views[selectedId]) {
@@ -110,8 +149,25 @@ export function CanvasStage({ store }: Props) {
     const s = store.getState();
 
     if (!gesture) {
+      if (s.editMode === 'mesh') {
+        const meshHit = hitTestMesh(s.displayDoc, s.meshes, p, s.selectedMeshId, 10);
+        store.setHover(null);
+        void meshHit;
+        return;
+      }
       const hit = hitTest(s.displayDoc, s.views, p);
       store.setHover(hit?.id ?? null);
+      return;
+    }
+
+    if (gesture.kind === 'vertex') {
+      const mesh = s.displayDoc.meshes[gesture.meshId];
+      if (!mesh) return;
+      // 当前指针世界坐标 + 起点偏移 = 新绑定世界坐标
+      store.updateBindDrag(gesture.meshId, gesture.vertexIndex, {
+        x: p.x + gesture.offset.x,
+        y: p.y + gesture.offset.y,
+      });
       return;
     }
 
@@ -145,7 +201,8 @@ export function CanvasStage({ store }: Props) {
 
   const finishGesture = (e: React.PointerEvent) => {
     if (gestureRef.current) {
-      store.endDrag();
+      if (gestureRef.current.kind === 'vertex') store.endBindDrag();
+      else store.endDrag();
       gestureRef.current = null;
     }
     try {
@@ -165,13 +222,15 @@ export function CanvasStage({ store }: Props) {
         onPointerMove={onPointerMove}
         onPointerUp={finishGesture}
         onPointerCancel={() => {
-          store.cancelDrag();
+          if (gestureRef.current?.kind === 'vertex') store.cancelBindDrag();
+          else store.cancelDrag();
           gestureRef.current = null;
         }}
       />
       <p className="canvas-hint">
         画布逻辑尺寸 {CANVAS_W}×{CANVAS_H}，屏幕坐标系：x 向右、y 向下，旋转正值为顺时针。
-        拖部件移动 · 拖顶部圆点旋转 · 背景不参与画布拾取（从对象树选中）。
+        对象模式：拖部件移动 · 拖顶部圆点旋转 · 背景不参与画布拾取（从对象树选中）。
+        网格模式：拖顶点改绑定图稿 · Shift+点击按当前骨/权重刷权重。
       </p>
     </div>
   );

@@ -1,9 +1,18 @@
 import { invert, transformPoint, type Mat3, type Vec2 } from './math2d';
-import type { HitResult, ObjectView, SceneDocument, ShapeDef } from './types';
+import type {
+  HitResult,
+  MeshSkin,
+  ObjectView,
+  SceneDocument,
+  ShapeDef,
+  SkinMesh,
+} from './types';
+import { isSkinCurrent } from './skinning';
 
 /**
  * Canvas 渲染器：所有图形均为内置矢量定义，按对象世界矩阵绘制，
  * 绘制顺序遵循 order（先画的在下层）。
+ * 网格蒙皮图稿用“变形后的世界坐标”直接绘制（不再叠加对象矩阵）。
  */
 
 interface RenderOptions {
@@ -11,6 +20,16 @@ interface RenderOptions {
   hoverId: string | null;
   /** 时间轴播放态下弱化选中框 */
   playing?: boolean;
+  /** 网格相关渲染选项 */
+  selectedMeshId?: string | null;
+  /** 当前网格的变形快照（仅当前指纹可用） */
+  meshSkins?: Record<string, MeshSkin>;
+  /** 是否显示网格三角与顶点 */
+  showMesh?: boolean;
+  /** 笔刷当前骨，用于权重热度着色 */
+  brushBoneId?: string | null;
+  /** 受编辑模式影响：object 模式不显示网格描边 */
+  editMode?: 'objects' | 'mesh';
 }
 
 export function renderScene(
@@ -36,6 +55,9 @@ export function renderScene(
     ctx.restore();
   }
 
+  // ---- 网格蒙皮图稿 ----
+  drawMeshes(ctx, doc, options, width, height);
+
   // 选中高亮与变换手柄
   if (options.selectedId && views[options.selectedId] && !options.playing) {
     drawSelection(ctx, doc, views[options.selectedId]);
@@ -59,6 +81,101 @@ export function renderScene(
       ctx.restore();
     }
   }
+}
+
+/**
+ * 绘制所有网格蒙皮图稿。
+ * - 只有与当前网格指纹一致（isSkinCurrent）的变形结果才会绘制；否则回退到绑定坐标；
+ * - 选中/网格模式时叠加三角网格与顶点；
+ * - 笔刷骨的权重以红色热度着色（权重越高越红）。
+ */
+function drawMeshes(
+  ctx: CanvasRenderingContext2D,
+  doc: SceneDocument,
+  options: RenderOptions,
+  _width: number,
+  _height: number,
+): void {
+  const meshes = Object.values(doc.meshes).sort((a, b) => a.order - b.order);
+  if (meshes.length === 0) return;
+  for (const mesh of meshes) {
+    const skin = options.meshSkins?.[mesh.id];
+    // 只接受与当前网格一致的结果；陈旧/缺失则回退绑定坐标（绝不画错误变形）
+    const usable =
+      skin && isSkinCurrent(mesh, skin) && skin.ok ? skin.positions : mesh.vertices;
+    const showMesh =
+      options.showMesh !== false &&
+      (options.editMode === 'mesh' || options.selectedMeshId === mesh.id);
+    drawMeshShape(ctx, mesh, usable, options, showMesh);
+  }
+}
+
+function drawMeshShape(
+  ctx: CanvasRenderingContext2D,
+  mesh: SkinMesh,
+  positions: Vec2[],
+  options: RenderOptions,
+  showMesh: boolean,
+): void {
+  ctx.save();
+  ctx.beginPath();
+  for (let t = 0; t < mesh.triangles.length; t++) {
+    const [a, b, c] = mesh.triangles[t];
+    const pa = positions[a];
+    const pb = positions[b];
+    const pc = positions[c];
+    if (!pa || !pb || !pc) continue;
+    ctx.moveTo(pa.x, pa.y);
+    ctx.lineTo(pb.x, pb.y);
+    ctx.lineTo(pc.x, pc.y);
+    ctx.closePath();
+  }
+  ctx.fillStyle = mesh.fill;
+  ctx.fill();
+
+  if (showMesh) {
+    // 三角网格线
+    ctx.strokeStyle = 'rgba(255,255,255,0.28)';
+    ctx.lineWidth = 0.8;
+    ctx.stroke();
+  } else {
+    ctx.strokeStyle = mesh.stroke;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  // 选中对象的轮廓
+  ctx.strokeStyle = mesh.stroke;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  if (showMesh && options.brushBoneId) {
+    // 笔刷指的骨权重热度
+    for (let i = 0; i < positions.length; i++) {
+      const w = mesh.weights[i]?.[options.brushBoneId] ?? 0;
+      if (w <= 0) continue;
+      const p = positions[i];
+      const r = 3 + 9 * w;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(232, 84, 64, ${0.15 + 0.55 * Math.min(1, w)})`;
+      ctx.fill();
+    }
+  }
+
+  if (showMesh) {
+    // 顶点
+    for (const p of positions) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.strokeStyle = '#2f7cf6';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
 }
 
 function applyMatrix(ctx: CanvasRenderingContext2D, M: Mat3): void {
@@ -329,4 +446,92 @@ export function hitRotateHandle(view: ObjectView, point: Vec2): boolean {
   const hx = view.worldPosition.x + Math.sin(angle) * 46;
   const hy = view.worldPosition.y - Math.cos(angle) * 46;
   return Math.hypot(point.x - hx, point.y - hy) <= 9;
+}
+
+export interface MeshHitResult {
+  meshId: string;
+  /** 命中的三角形中最靠近该点的顶点（拖绑定顶点用） */
+  nearestVertex: number;
+  /** 该顶点当前变形后位置 */
+  nearestPoint: Vec2;
+  /** 命中点是否在网格内部 */
+  inside: boolean;
+}
+
+/**
+ * 网格命中测试。
+ *
+ * 只使用与当前网格指纹/版本一致的变形结果或绑定坐标，一旦陈旧则视为不可命中，
+ * 从而保证撤销笔刷、换表示、删骨后旧结果不会进入命中测试。
+ * 返回最近顶点，便于“选中并拖动绑定顶点”。
+ */
+export function hitTestMesh(
+  doc: SceneDocument,
+  meshSkins: Record<string, MeshSkin>,
+  point: Vec2,
+  meshId?: string | null,
+  vertexRadius = 10,
+): MeshHitResult | null {
+  const meshes = Object.values(doc.meshes)
+    .filter((m) => (meshId ? m.id === meshId : true))
+    .sort((a, b) => b.order - a.order);
+  for (const mesh of meshes) {
+    const skin = meshSkins[mesh.id];
+    const positions =
+      skin && isSkinCurrent(mesh, skin) && skin.ok ? skin.positions : mesh.vertices;
+
+    // 顶点优先：命中最近的顶点环
+    let bestVertex = -1;
+    let bestDist = Infinity;
+    for (let i = 0; i < positions.length; i++) {
+      const d = Math.hypot(positions[i].x - point.x, positions[i].y - point.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestVertex = i;
+      }
+    }
+    const inside = pointInMesh(mesh, positions, point);
+    if (bestDist <= vertexRadius) {
+      return {
+        meshId: mesh.id,
+        nearestVertex: bestVertex,
+        nearestPoint: positions[bestVertex],
+        inside,
+      };
+    }
+    if (inside) {
+      return {
+        meshId: mesh.id,
+        nearestVertex: bestVertex,
+        nearestPoint: positions[bestVertex],
+        inside: true,
+      };
+    }
+  }
+  return null;
+}
+
+/** 点是否落在网格任一三角形内（世界坐标） */
+function pointInMesh(mesh: SkinMesh, positions: Vec2[], p: Vec2): boolean {
+  for (const [a, b, c] of mesh.triangles) {
+    const pa = positions[a];
+    const pb = positions[b];
+    const pc = positions[c];
+    if (!pa || !pb || !pc) continue;
+    if (pointInTriangle(p, pa, pb, pc)) return true;
+  }
+  return false;
+}
+
+function pointInTriangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2): boolean {
+  const d1 = sign(p, a, b);
+  const d2 = sign(p, b, c);
+  const d3 = sign(p, c, a);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+function sign(p1: Vec2, p2: Vec2, p3: Vec2): number {
+  return (p1.x - p3.x) * (p2.y - p3.y) - (p2.x - p3.x) * (p1.y - p3.y);
 }
